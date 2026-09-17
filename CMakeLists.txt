@@ -23,3 +23,22 @@ target_link_libraries(qu
     PRIVATE
         SQLite3::SQLite3
 )
+
+# Optional: cmake --build build --target format
+find_program(CLANG_FORMAT_EXE NAMES clang-format)
+if(CLANG_FORMAT_EXE)
+    file(GLOB_RECURSE QU_FORMAT_SOURCES
+        CONFIGURE_DEPENDS
+        "${CMAKE_CURRENT_SOURCE_DIR}/app/*.[ch]pp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/app/*.h"
+        "${CMAKE_CURRENT_SOURCE_DIR}/include/*.[ch]pp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/include/*.h"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/*.[ch]pp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/*.h"
+    )
+    add_custom_target(format
+        COMMAND ${CLANG_FORMAT_EXE} -i ${QU_FORMAT_SOURCES}
+        COMMENT "Running clang-format"
+        VERBATIM
+    )
+endif()
