@@ -4,7 +4,7 @@
 **Version:** V1  
 **Current phase:** Phase 3 — Queue Engine  
 **Related:** [REQUIREMENTS.md](REQUIREMENTS.md) · [SPEC.md](SPEC.md)  
-**Last updated:** 2026-09-18
+**Last updated:** 2026-09-20
 
 What to build next, and what’s already done. Requirements and design live in the other docs.
 
@@ -12,18 +12,24 @@ What to build next, and what’s already done. Requirements and design live in t
 
 ## Status summary
 
-V1 Phase 3 is focused on the **in-process queue engine**: durable enqueue, delivery via `receive()`, restart recovery, FIFO ordering, and capacity backpressure.
+V1 Phase 3 now uses **reservation-based bounded prefetch**:
+
+```text
+PENDING → RESERVED (QU node) → RUNNING (worker) → SUCCESS/FAILED/DLQ
+```
+
+Local `pendingTasks` holds **only RESERVED** tasks (size ≤ `prefetchSize`).
 
 | Area | Status |
 |------|--------|
-| Ordering (`FIFO` / `NONE`) + sequence | Done |
+| Ordering + sequence | Done |
 | Atomic `enqueueIfCapacity()` | Done |
-| `findPending()` recovery | Done |
-| `update()` | Done |
-| `Queue::enqueue()` / `receive()` / `recover()` | Done |
-| Incoming tasks forced to `PENDING` | Done |
+| `reserveBatch()` (no N+1 `findById`) | Done |
+| Atomic `claimReserved()` | Done |
+| `releaseExpiredReservations()` + local cleanup | Done |
+| Bounded prefetch / refill / recover | Done |
 | Completion ACK / FAIL | Not started |
-| Heartbeat / lease / re-delivery | Not started |
+| Worker lease reaper / heartbeat | Not started (fields set on claim) |
 | Worker runtime / HTTP API | Later phases |
 
 ---
@@ -52,7 +58,7 @@ PHASE 8  Production / Scale
 |-------|--------|---------|
 | **1 — Foundation** | Types, config, project layout | Done |
 | **2 — Persistence** | SQLite `TaskStore`, schema, CRUD | Done |
-| **3 — Queue Engine** | Enqueue, receive, recover, ordering, capacity; then ACK/FAIL | **In progress** |
+| **3 — Queue Engine** | Reserve/claim/prefetch; then ACK/FAIL | **In progress** |
 | **4 — Service / API** | HTTP (or similar) producer/worker surface | Not started |
 | **5 — Worker Execution** | Worker loop, execute handlers | Not started |
 | **6 — Reliability** | Heartbeat, lease expiry, re-delivery, retries, DLQ | Not started |
@@ -66,12 +72,15 @@ PHASE 8  Production / Scale
 - [x] `Ordering` (`FIFO` / `NONE`)
 - [x] Sequence handling
 - [x] Atomic `enqueueIfCapacity()`
-- [x] `findPending()` for recovery
-- [x] `update()`
-- [x] `Queue::enqueue()`
-- [x] `Queue::receive()`
-- [x] `Queue::recover()`
-- [x] Tests: restart recovery + FIFO + capacity + RUNNING not recovered + duplicate ID
+- [x] `readTaskFromStatement()`
+- [x] `reserveBatch()` atomic + full-row SELECT (no N+1)
+- [x] `claimReserved()` atomic `RESERVED → RUNNING`
+- [x] `releaseExpiredReservations()`
+- [x] Local buffer expiry cleanup
+- [x] `Queue::enqueue()` persists `PENDING` then `maybeRefill`
+- [x] `Queue::receive(workerId)` claims via reservation
+- [x] `Queue::recover()` = release expired + refill
+- [x] Tests: FIFO, restart, capacity, RUNNING skip, dup id, reserved-only buffer, expiry
 - [ ] Completion ACK (`RUNNING → SUCCESS`)
 - [ ] Failure path (`RUNNING → FAILED` / retry / DLQ handoff)
 
@@ -79,13 +88,14 @@ PHASE 8  Production / Scale
 
 ---
 
-## Verified Phase 3 behaviors
+## Verified behaviors
 
 Smoke tests in `app/main.cpp` cover:
 
-1. `enqueue(A,B,C)` → receive `A,B,C` (FIFO + sequences `1,2,3`)
-2. Restart → pending tasks recovered in FIFO order
-3. `maxQueueSize = 2` → third enqueue rejected
-4. `receive()` persists `PENDING → RUNNING`
-5. Restart does **not** recover `RUNNING` tasks
-6. Duplicate task IDs rejected by DB primary key
+1. FIFO `enqueue(A,B,C)` → `receive` → `A,B,C` as `RUNNING` with attempt/lease fields
+2. Restart after reservation expiry → FIFO recovery via release + refill
+3. `maxQueueSize = 2` → third enqueue rejected (`PENDING+RESERVED` capacity)
+4. `receive` is `RESERVED → RUNNING`; restart does not recover `RUNNING`
+5. Duplicate task IDs rejected
+6. Enqueue does not put raw `PENDING` into the local buffer
+7. Expired local reservations are discarded; DB reaper + refill restores delivery

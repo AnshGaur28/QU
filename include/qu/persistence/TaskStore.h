@@ -1,49 +1,63 @@
 #pragma once
 
-#include <cstddef>
-#include <optional>
-#include <string>
-#include <vector>
-
-#include <sqlite3.h>
-
 #include "qu/queue/Ordering.h"
 #include "qu/tasks/Task.h"
 
+#include <chrono>
+#include <cstddef>
+#include <optional>
+#include <sqlite3.h>
+#include <string>
+#include <vector>
+
 namespace qu {
+
+enum class ReservationStatus { RESERVED, NONE };
+
+struct ReservationResult {
+    ReservationStatus status = ReservationStatus::NONE;
+    std::vector<Task> tasks;
+};
 
 class TaskStore {
 public:
     explicit TaskStore(const std::string& dbPath);
-
     ~TaskStore();
 
     void save(const Task& task);
-
     void update(const Task& task);
-
     void remove(const Task& task);
 
-    std::optional<Task> findById(
-        const std::string& id
-    ) const;
-
+    std::optional<Task> findById(const std::string& id) const;
     std::size_t countPending() const;
+    std::size_t countQueued() const; // PENDING + RESERVED
+    std::vector<Task> findPending(Ordering ordering) const;
 
-    std::vector<Task> findPending(
-        Ordering ordering
-    ) const;
+    void enqueueIfCapacity(Task& task, std::size_t maxQueueSize, Ordering ordering);
 
-    void enqueueIfCapacity(
-        Task& task,
-        std::size_t maxQueueSize,
-        Ordering ordering
+    ReservationResult reserveBatch(
+        std::size_t limit,
+        Ordering ordering,
+        const std::string& instanceId,
+        std::chrono::seconds reservationTimeout
     );
+
+    std::optional<Task> claimReserved(
+        const std::string& taskId,
+        const std::string& reservationId,
+        const std::string& reservedBy,
+        const std::string& workerId,
+        std::chrono::seconds visibilityTimeout,
+        std::chrono::seconds maxExecutionTime
+    );
+
+    std::size_t releaseExpiredReservations();
 
 private:
     sqlite3* db = nullptr;
 
     void createTables();
+    Task readTaskFromStatement(sqlite3_stmt* statement) const;
 };
 
-}
+} // namespace qu

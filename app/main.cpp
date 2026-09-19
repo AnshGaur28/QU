@@ -1,14 +1,18 @@
-#include <cstdio>
-#include <iostream>
-#include <stdexcept>
-#include <string>
-
 #include "qu/persistence/TaskStore.h"
 #include "qu/queue/Queue.h"
 #include "qu/queue/QueueConfig.h"
 #include "qu/tasks/Task.h"
 
+#include <chrono>
+#include <cstdio>
+#include <iostream>
+#include <stdexcept>
+#include <string>
+#include <thread>
+
 namespace {
+
+constexpr const char* kWorker = "worker-1";
 
 qu::Task makeTask(const std::string& id) {
     qu::Task task;
@@ -22,28 +26,39 @@ void expect(bool condition, const std::string& message) {
     }
 }
 
+qu::QueueConfig fifoConfig() {
+    qu::QueueConfig config;
+    config.ordering = qu::Ordering::FIFO;
+    config.prefetchSize = 100;
+    config.prefetchLowWaterMark = 25;
+    return config;
+}
+
 void testFifoReceiveOrder(const std::string& dbPath) {
     std::remove(dbPath.c_str());
 
     qu::TaskStore store(dbPath);
-    qu::QueueConfig config;
-    config.ordering = qu::Ordering::FIFO;
-    qu::Queue queue(config, store);
+    qu::Queue queue(fifoConfig(), store);
 
     queue.enqueue(makeTask("A"));
     queue.enqueue(makeTask("B"));
     queue.enqueue(makeTask("C"));
 
-    auto a = queue.receive();
-    auto b = queue.receive();
-    auto c = queue.receive();
+    auto a = queue.receive(kWorker);
+    auto b = queue.receive(kWorker);
+    auto c = queue.receive(kWorker);
 
     expect(a.has_value() && a->id == "A", "FIFO: first receive should be A");
     expect(b.has_value() && b->id == "B", "FIFO: second receive should be B");
     expect(c.has_value() && c->id == "C", "FIFO: third receive should be C");
+    expect(a->state == qu::TaskState::RUNNING, "FIFO: A should be RUNNING");
+    expect(a->attempt_id.has_value(), "FIFO: A should have attempt_id");
+    expect(a->claimed_by == std::string(kWorker), "FIFO: A claimed_by worker");
+    expect(a->lease_until.has_value(), "FIFO: A has lease_until");
     expect(a->sequence.has_value() && a->sequence.value() == 1, "FIFO: A sequence 1");
     expect(b->sequence.has_value() && b->sequence.value() == 2, "FIFO: B sequence 2");
     expect(c->sequence.has_value() && c->sequence.value() == 3, "FIFO: C sequence 3");
+    expect(!a->reservation_id.has_value(), "FIFO: reservation cleared after claim");
 
     std::cout << "PASS: FIFO receive order\n";
 }
@@ -53,22 +68,23 @@ void testRestartRecovery(const std::string& dbPath) {
 
     {
         qu::TaskStore store(dbPath);
-        qu::QueueConfig config;
-        config.ordering = qu::Ordering::FIFO;
+        auto config = fifoConfig();
+        config.reservationTimeout = std::chrono::seconds(1);
         qu::Queue queue(config, store);
         queue.enqueue(makeTask("A"));
         queue.enqueue(makeTask("B"));
         queue.enqueue(makeTask("C"));
+        // Leave A,B,C RESERVED by this dying instance.
     }
 
-    qu::TaskStore store(dbPath);
-    qu::QueueConfig config;
-    config.ordering = qu::Ordering::FIFO;
-    qu::Queue queue(config, store);
+    std::this_thread::sleep_for(std::chrono::milliseconds(1100));
 
-    auto a = queue.receive();
-    auto b = queue.receive();
-    auto c = queue.receive();
+    qu::TaskStore store(dbPath);
+    qu::Queue queue(fifoConfig(), store);
+
+    auto a = queue.receive(kWorker);
+    auto b = queue.receive(kWorker);
+    auto c = queue.receive(kWorker);
 
     expect(a.has_value() && a->id == "A", "recover: first should be A");
     expect(b.has_value() && b->id == "B", "recover: second should be B");
@@ -81,9 +97,8 @@ void testCapacityLimit(const std::string& dbPath) {
     std::remove(dbPath.c_str());
 
     qu::TaskStore store(dbPath);
-    qu::QueueConfig config;
+    auto config = fifoConfig();
     config.maxQueueSize = 2;
-    config.ordering = qu::Ordering::FIFO;
     qu::Queue queue(config, store);
 
     queue.enqueue(makeTask("A"));
@@ -97,7 +112,7 @@ void testCapacityLimit(const std::string& dbPath) {
     }
 
     expect(rejected, "capacity: third enqueue should throw");
-    expect(store.countPending() == 2, "capacity: pending count should stay 2");
+    expect(store.countQueued() == 2, "capacity: queued (PENDING+RESERVED) stays 2");
 
     std::cout << "PASS: capacity limit rejects third enqueue\n";
 }
@@ -107,40 +122,41 @@ void testReceiveMarksRunningAndSkipsOnRestart(const std::string& dbPath) {
 
     {
         qu::TaskStore store(dbPath);
-        qu::QueueConfig config;
+        auto config = fifoConfig();
+        config.reservationTimeout = std::chrono::seconds(1);
         qu::Queue queue(config, store);
         queue.enqueue(makeTask("A"));
         queue.enqueue(makeTask("B"));
 
-        auto a = queue.receive();
+        auto a = queue.receive(kWorker);
         expect(a.has_value() && a->id == "A", "receive: got A");
         expect(a->state == qu::TaskState::RUNNING, "receive: A is RUNNING");
 
         auto persisted = store.findById("A");
         expect(
-            persisted.has_value() &&
-                persisted->state == qu::TaskState::RUNNING,
+            persisted.has_value() && persisted->state == qu::TaskState::RUNNING,
             "receive: DB state is RUNNING"
         );
+        // B remains RESERVED by this instance until reservation timeout.
     }
 
+    std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+
     qu::TaskStore store(dbPath);
-    qu::QueueConfig config;
-    qu::Queue queue(config, store);
+    qu::Queue queue(fifoConfig(), store);
 
-    auto next = queue.receive();
-    expect(next.has_value() && next->id == "B", "restart: only PENDING B recovered");
-    expect(!queue.receive().has_value(), "restart: RUNNING A not recovered");
+    auto next = queue.receive(kWorker);
+    expect(next.has_value() && next->id == "B", "restart: only B recovered");
+    expect(!queue.receive(kWorker).has_value(), "restart: RUNNING A not recovered");
 
-    std::cout << "PASS: receive PENDING->RUNNING; RUNNING not recovered\n";
+    std::cout << "PASS: receive RESERVED->RUNNING; RUNNING not recovered\n";
 }
 
 void testDuplicateIdRejected(const std::string& dbPath) {
     std::remove(dbPath.c_str());
 
     qu::TaskStore store(dbPath);
-    qu::QueueConfig config;
-    qu::Queue queue(config, store);
+    qu::Queue queue(fifoConfig(), store);
 
     queue.enqueue(makeTask("A"));
 
@@ -152,9 +168,54 @@ void testDuplicateIdRejected(const std::string& dbPath) {
     }
 
     expect(rejected, "duplicate id should be rejected");
-    expect(store.countPending() == 1, "duplicate id: only one pending row");
+    expect(store.countQueued() == 1, "duplicate id: only one queued row");
 
     std::cout << "PASS: duplicate task id rejected\n";
+}
+
+void testEnqueueDoesNotBufferPending(const std::string& dbPath) {
+    std::remove(dbPath.c_str());
+
+    qu::TaskStore store(dbPath);
+    auto config = fifoConfig();
+    config.prefetchSize = 1;
+    config.prefetchLowWaterMark = 0;
+    qu::Queue queue(config, store);
+
+    queue.enqueue(makeTask("A"));
+    queue.enqueue(makeTask("B"));
+
+    // Prefetch size 1: only one RESERVED in buffer; the other stays PENDING in DB.
+    expect(store.countQueued() == 2, "buffer: both tasks queued in DB");
+    auto first = queue.receive(kWorker);
+    expect(first.has_value() && first->id == "A", "buffer: first claimed is A");
+    auto second = queue.receive(kWorker);
+    expect(second.has_value() && second->id == "B", "buffer: second claimed is B after refill");
+
+    std::cout << "PASS: enqueue keeps PENDING durable; buffer is reserved-only\n";
+}
+
+void testStaleReservationDiscarded(const std::string& dbPath) {
+    std::remove(dbPath.c_str());
+
+    qu::TaskStore store(dbPath);
+    auto config = fifoConfig();
+    config.reservationTimeout = std::chrono::seconds(1);
+    config.prefetchLowWaterMark = 25;
+    qu::Queue queue(config, store);
+
+    queue.enqueue(makeTask("A"));
+    queue.enqueue(makeTask("B"));
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+
+    // Local buffer may hold expired reservations; receive should release + refill + claim.
+    auto first = queue.receive(kWorker);
+    auto second = queue.receive(kWorker);
+    expect(first.has_value() && second.has_value(), "expiry: both tasks eventually claimed");
+    expect(first->id == "A" && second->id == "B", "expiry: FIFO restored after release+refill");
+
+    std::cout << "PASS: expired local reservations discarded safely\n";
 }
 
 } // namespace
@@ -168,6 +229,8 @@ int main() {
         testCapacityLimit(dbPath);
         testReceiveMarksRunningAndSkipsOnRestart(dbPath);
         testDuplicateIdRejected(dbPath);
+        testEnqueueDoesNotBufferPending(dbPath);
+        testStaleReservationDiscarded(dbPath);
         std::cout << "All core queue tests passed\n";
         return 0;
     } catch (const std::exception& ex) {

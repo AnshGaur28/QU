@@ -5,7 +5,9 @@ Durable in-process task queue (C++20 + SQLite).
 **Version:** V1  
 **Phase:** 3 — Queue Engine
 
-QU persists tasks to SQLite and keeps a fast in-memory pending deque. On restart, pending tasks are recovered (FIFO when configured).
+QU persists tasks to SQLite and keeps a **bounded local buffer of RESERVED tasks**.
+
+Ownership: `PENDING → RESERVED (QU node) → RUNNING (worker)`.
 
 ## Docs
 
@@ -17,13 +19,14 @@ QU persists tasks to SQLite and keeps a fast in-memory pending deque. On restart
 
 ## What’s working (Phase 3)
 
-- `enqueue()` — force `PENDING`, atomic capacity check, optional FIFO sequence, durable insert, then deque
-- `receive()` — claim front task as `RUNNING` in DB, then pop deque
-- `recover()` — reload `PENDING` tasks on startup
-- Backpressure via `maxQueueSize`
+- `enqueue()` — durable `PENDING`, then refill reserved buffer
+- `reserveBatch()` — atomic prefetch into local deque (`≤ prefetchSize`)
+- `receive(workerId)` — atomic `claimReserved` (`RESERVED → RUNNING`)
+- Reservation expiry reaper + local buffer cleanup
+- Backpressure via `maxQueueSize` on `PENDING + RESERVED`
 - Ordering: `FIFO` or `NONE`
 
-Not yet: completion ACK/FAIL, leases/heartbeat, workers, HTTP API.
+Not yet: completion ACK/FAIL, RUNNING lease reaper/heartbeat, workers, HTTP API.
 
 ## Build
 
@@ -82,10 +85,10 @@ config.maxQueueSize = 10000;
 qu::Queue queue(config, store);
 
 qu::Task task;
-task.id = "task-1";
+task.id = "task-1"; // optional — auto UUID if empty
 queue.enqueue(task);
 
-if (auto t = queue.receive()) {
-    // worker holds RUNNING task
+if (auto t = queue.receive("worker-1")) {
+    // worker holds RUNNING task (attempt_id, lease_until set)
 }
 ```

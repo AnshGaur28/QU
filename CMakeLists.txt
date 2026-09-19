@@ -12,6 +12,7 @@ add_executable(qu
     app/main.cpp
     src/queue/Queue.cpp
     src/persistence/TaskStore.cpp
+    src/util/Uuid.cpp
 )
 
 target_include_directories(qu

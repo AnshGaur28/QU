@@ -6,7 +6,8 @@ Standard: c++20
 IndentWidth: 4
 TabWidth: 4
 UseTab: Never
-ColumnLimit: 80
+# 80 is too tight for C++ + long error strings / SQLite calls
+ColumnLimit: 100
 
 AccessModifierOffset: -4
 NamespaceIndentation: None
@@ -23,18 +24,22 @@ BreakConstructorInitializers: BeforeColon
 ConstructorInitializerIndentWidth: 4
 AlwaysBreakTemplateDeclarations: Yes
 
+# Prefer keeping args readable when wrapping
+BinPackArguments: false
+BinPackParameters: false
+AllowAllParametersOfDeclarationOnNextLine: false
+AlignAfterOpenBracket: BlockIndent
+
 PointerAlignment: Left
 ReferenceAlignment: Left
 QualifierAlignment: Left
 
 IncludeBlocks: Regroup
 IncludeCategories:
-  - Regex: '^<.*'
+  - Regex: '^".*"'
     Priority: 1
-  - Regex: '^"qu/'
+  - Regex: '^<.*'
     Priority: 2
-  - Regex: '.*'
-    Priority: 3
 
 SortIncludes: CaseSensitive
 SpaceAfterCStyleCast: false
@@ -44,6 +49,5 @@ SpacesInAngles: Never
 SpacesInParentheses: false
 SpacesInSquareBrackets: false
 
-# Keep empty lines from getting extreme, but don't crush readability
-MaxEmptyLinesToKeep: 2
+MaxEmptyLinesToKeep: 1
 KeepEmptyLinesAtTheStartOfBlocks: false
