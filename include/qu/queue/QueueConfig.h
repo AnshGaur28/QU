@@ -28,6 +28,11 @@ struct QueueConfig {
 
     // How long QU owns a RESERVED task.
     std::chrono::seconds reservationTimeout{30};
+
+    // Background maintainer: reservation reaper + prefetch refill.
+    bool enableMaintenanceThread = true;
+    bool enableMaintenanceRefill = true;
+    std::chrono::milliseconds maintenanceInterval{500};
 };
 
 } // namespace qu

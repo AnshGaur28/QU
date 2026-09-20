@@ -7,6 +7,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
 find_package(SQLite3 REQUIRED)
+find_package(Threads REQUIRED)
 
 add_executable(qu
     app/main.cpp
@@ -23,6 +24,7 @@ target_include_directories(qu
 target_link_libraries(qu
     PRIVATE
         SQLite3::SQLite3
+        Threads::Threads
 )
 
 # Optional: cmake --build build --target format

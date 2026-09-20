@@ -11,6 +11,66 @@ namespace qu {
 Queue::Queue(const QueueConfig& config, TaskStore& taskStore)
     : config(config), taskStore(taskStore), instanceId(generateUuid()) {
     recover();
+    startMaintenanceThread();
+}
+
+Queue::~Queue() {
+    stopMaintenanceThread();
+}
+
+void Queue::startMaintenanceThread() {
+    if (!config.enableMaintenanceThread) {
+        return;
+    }
+
+    stop_ = false;
+    maintenanceThread_ = std::thread([this] { maintenanceLoop(); });
+}
+
+void Queue::stopMaintenanceThread() {
+    if (!maintenanceThread_.joinable()) {
+        return;
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        stop_ = true;
+    }
+    cv_.notify_all();
+    maintenanceThread_.join(
+    ); // "Wait until this thread has finished and then destroy the Queue object."
+}
+
+void Queue::maintenanceLoop() {
+    while (true) {
+        {
+            std::unique_lock<std::mutex> lock(mutex_
+            ); // unique_lock allows condition_variable::wait() to temporarily
+            // release mutex_ while waiting, then reacquire it before returning.
+            cv_.wait_for(lock, config.maintenanceInterval, [this] { return stop_.load(); });
+            if (stop_) {
+                return;
+            }
+
+            try {
+                runMaintenanceOnce();
+            } catch (...) {
+                // Keep the maintainer alive; next tick retries.
+            }
+        }
+    }
+}
+
+void Queue::runMaintenanceOnce() {
+    removeExpiredLocalReservations();
+    if (config.enableMaintenanceRefill) {
+        checkAndRefill();
+    }
+}
+
+std::size_t Queue::reservedBufferSize() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return pendingTasks.size();
 }
 
 void Queue::enqueue(Task task) {
@@ -33,23 +93,28 @@ void Queue::enqueue(Task task) {
         task.created_at = std::chrono::system_clock::now();
     }
 
-    // Durable PENDING write only — local buffer holds RESERVED tasks via refill.
+    std::lock_guard<std::mutex> lock(mutex_);
     taskStore.enqueueIfCapacity(task, config.maxQueueSize, config.ordering);
     checkAndRefill();
 }
 
 std::optional<Task> Queue::receive(const std::string& workerId) {
-    // Bound retries so a logic bug cannot spin forever.
-    while (true) {
-        removeExpiredLocalReservations();
-        checkAndRefill();
+    constexpr int kMaxClaimAttempts = 10000;
 
-        if (pendingTasks.empty()) {
-            return std::nullopt;
+    for (int attempt = 0; attempt < kMaxClaimAttempts; ++attempt) {
+        Task task;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            removeExpiredLocalReservations();
+            checkAndRefill();
+
+            if (pendingTasks.empty()) {
+                return std::nullopt;
+            }
+
+            task = std::move(pendingTasks.front());
+            pendingTasks.pop_front();
         }
-
-        Task task = std::move(pendingTasks.front());
-        pendingTasks.pop_front();
 
         if (!task.reservation_id.has_value()) {
             continue;
@@ -67,10 +132,14 @@ std::optional<Task> Queue::receive(const std::string& workerId) {
         if (claimed.has_value()) {
             return claimed;
         }
+        // Stale reservation discarded from local buffer; try next.
     }
+
+    throw std::runtime_error("receive() exceeded claim attempts — possible reservation loop");
 }
 
 void Queue::recover() {
+    std::lock_guard<std::mutex> lock(mutex_);
     taskStore.releaseExpiredReservations();
     pendingTasks.clear();
     refill();
@@ -107,7 +176,6 @@ void Queue::removeExpiredLocalReservations() {
     }
 
     pendingTasks = std::move(kept);
-    // DB remains authoritative; releaseExpiredReservations makes expired rows PENDING again.
     taskStore.releaseExpiredReservations();
 }
 

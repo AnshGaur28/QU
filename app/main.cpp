@@ -5,6 +5,7 @@
 
 #include <chrono>
 #include <cstdio>
+#include <functional>
 #include <iostream>
 #include <stdexcept>
 #include <string>
@@ -31,6 +32,7 @@ qu::QueueConfig fifoConfig() {
     config.ordering = qu::Ordering::FIFO;
     config.prefetchSize = 100;
     config.prefetchLowWaterMark = 25;
+    config.maintenanceInterval = std::chrono::milliseconds(100);
     return config;
 }
 
@@ -218,6 +220,94 @@ void testStaleReservationDiscarded(const std::string& dbPath) {
     std::cout << "PASS: expired local reservations discarded safely\n";
 }
 
+void waitUntil(const std::function<bool()>& predicate, const std::string& message) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    while (std::chrono::steady_clock::now() < deadline) {
+        if (predicate()) {
+            return;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    throw std::runtime_error("TEST FAILED (timeout): " + message);
+}
+
+void testMaintenanceReapsExpiredWithoutReceive(const std::string& dbPath) {
+    std::remove(dbPath.c_str());
+
+    qu::TaskStore store(dbPath);
+    auto config = fifoConfig();
+    config.reservationTimeout = std::chrono::seconds(1);
+    config.maintenanceInterval = std::chrono::milliseconds(100);
+    config.enableMaintenanceThread = true;
+    config.enableMaintenanceRefill = false; // isolate reaper from prefetch
+    qu::Queue queue(config, store);
+
+    queue.enqueue(makeTask("A"));
+    queue.enqueue(makeTask("B"));
+
+    // Enqueue still event-refills once; tasks should be RESERVED.
+    expect(
+        store.findById("A")->state == qu::TaskState::RESERVED,
+        "maint-reap: A starts RESERVED"
+    );
+
+    // No receive — only the background reaper should return rows to PENDING.
+    waitUntil(
+        [&] {
+            auto a = store.findById("A");
+            auto b = store.findById("B");
+            return a && b && a->state == qu::TaskState::PENDING &&
+                   b->state == qu::TaskState::PENDING;
+        },
+        "maint-reap: expired RESERVED become PENDING without receive"
+    );
+
+    expect(queue.reservedBufferSize() == 0, "maint-reap: local buffer cleared");
+
+    std::cout << "PASS: maintenance reaps expired reservations without receive\n";
+}
+
+void testMaintenanceRefillsAfterExpiry(const std::string& dbPath) {
+    std::remove(dbPath.c_str());
+
+    qu::TaskStore store(dbPath);
+    auto config = fifoConfig();
+    config.reservationTimeout = std::chrono::seconds(1);
+    config.maintenanceInterval = std::chrono::milliseconds(100);
+    config.prefetchSize = 2;
+    config.prefetchLowWaterMark = 2; // always try to keep buffer full
+    config.enableMaintenanceThread = true;
+    config.enableMaintenanceRefill = true;
+    qu::Queue queue(config, store);
+
+    queue.enqueue(makeTask("A"));
+    queue.enqueue(makeTask("B"));
+
+    const auto initialA = store.findById("A");
+    expect(initialA.has_value() && initialA->reservation_id.has_value(), "maint-refill: A reserved");
+    const std::string oldReservationId = *initialA->reservation_id;
+
+    // Same maintenance tick reaps then refills, so we may never observe PENDING.
+    // A new reservation_id proves expiry cleanup + background prefetch ran.
+    waitUntil(
+        [&] {
+            auto a = store.findById("A");
+            auto b = store.findById("B");
+            return a && b && a->state == qu::TaskState::RESERVED &&
+                   b->state == qu::TaskState::RESERVED && a->reservation_id.has_value() &&
+                   *a->reservation_id != oldReservationId && queue.reservedBufferSize() == 2;
+        },
+        "maint-refill: background prefetch re-reserves with new reservation ids"
+    );
+
+    auto first = queue.receive(kWorker);
+    auto second = queue.receive(kWorker);
+    expect(first.has_value() && second.has_value(), "maint-refill: can claim after background refill");
+    expect(first->id == "A" && second->id == "B", "maint-refill: FIFO preserved");
+
+    std::cout << "PASS: maintenance refills buffer after reservation expiry\n";
+}
+
 } // namespace
 
 int main() {
@@ -231,6 +321,8 @@ int main() {
         testDuplicateIdRejected(dbPath);
         testEnqueueDoesNotBufferPending(dbPath);
         testStaleReservationDiscarded(dbPath);
+        testMaintenanceReapsExpiredWithoutReceive(dbPath);
+        testMaintenanceRefillsAfterExpiry(dbPath);
         std::cout << "All core queue tests passed\n";
         return 0;
     } catch (const std::exception& ex) {

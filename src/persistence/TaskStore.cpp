@@ -5,7 +5,7 @@
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
-#include <iostream>
+#include <mutex>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -162,6 +162,7 @@ Task TaskStore::readTaskFromStatement(sqlite3_stmt* statement) const {
 }
 
 void TaskStore::save(const Task& task) {
+    std::lock_guard<std::recursive_mutex> lock(dbMutex_);
     const char* sql = R"(
         INSERT INTO tasks (
             id, state, retry_count, created_at, started_at, finished_at, sequence,
@@ -206,6 +207,7 @@ void TaskStore::save(const Task& task) {
 }
 
 void TaskStore::update(const Task& task) {
+    std::lock_guard<std::recursive_mutex> lock(dbMutex_);
     const char* sql = R"(
         UPDATE tasks
         SET
@@ -262,6 +264,7 @@ void TaskStore::update(const Task& task) {
 }
 
 void TaskStore::remove(const Task& task) {
+    std::lock_guard<std::recursive_mutex> lock(dbMutex_);
     const char* sql = R"(
         DELETE FROM tasks
         WHERE id = ?;
@@ -282,6 +285,7 @@ void TaskStore::remove(const Task& task) {
 }
 
 std::optional<Task> TaskStore::findById(const std::string& id) const {
+    std::lock_guard<std::recursive_mutex> lock(dbMutex_);
     std::string sql = std::string("SELECT ") + kFullTaskSelectColumns + " FROM tasks WHERE id = ?;";
     sqlite3_stmt* statement = nullptr;
     int result = sqlite3_prepare_v2(db, sql.c_str(), -1, &statement, nullptr);
@@ -309,6 +313,7 @@ std::optional<Task> TaskStore::findById(const std::string& id) const {
 }
 
 std::size_t TaskStore::countPending() const {
+    std::lock_guard<std::recursive_mutex> lock(dbMutex_);
     const char* sql = R"(
         SELECT COUNT(*)
         FROM tasks
@@ -335,6 +340,7 @@ std::size_t TaskStore::countPending() const {
 }
 
 std::size_t TaskStore::countQueued() const {
+    std::lock_guard<std::recursive_mutex> lock(dbMutex_);
     const char* sql = R"(
         SELECT COUNT(*)
         FROM tasks
@@ -362,8 +368,9 @@ std::size_t TaskStore::countQueued() const {
 }
 
 std::vector<Task> TaskStore::findPending(Ordering ordering) const {
-    std::string sql = std::string("SELECT ") + kFullTaskSelectColumns +
-                      " FROM tasks WHERE state = ?";
+    std::lock_guard<std::recursive_mutex> lock(dbMutex_);
+    std::string sql =
+        std::string("SELECT ") + kFullTaskSelectColumns + " FROM tasks WHERE state = ?";
     if (ordering == Ordering::FIFO) {
         sql += " ORDER BY sequence ASC";
     }
@@ -399,6 +406,7 @@ std::vector<Task> TaskStore::findPending(Ordering ordering) const {
 }
 
 void TaskStore::enqueueIfCapacity(Task& task, std::size_t maxQueueSize, Ordering ordering) {
+    std::lock_guard<std::recursive_mutex> lock(dbMutex_);
     int result = sqlite3_exec(db, "BEGIN IMMEDIATE;", nullptr, nullptr, nullptr);
     if (result != SQLITE_OK) {
         throw std::runtime_error("Failed to begin transaction: " + std::string(sqlite3_errmsg(db)));
@@ -429,7 +437,6 @@ void TaskStore::enqueueIfCapacity(Task& task, std::size_t maxQueueSize, Ordering
         sqlite3_finalize(countStatement);
 
         if (queuedCount >= maxQueueSize) {
-            sqlite3_exec(db, "ROLLBACK;", nullptr, nullptr, nullptr);
             throw std::runtime_error("Queue capacity exceeded");
         }
 
@@ -485,6 +492,7 @@ ReservationResult TaskStore::reserveBatch(
     const std::string& instanceId,
     std::chrono::seconds reservationTimeout
 ) {
+    std::lock_guard<std::recursive_mutex> lock(dbMutex_);
     if (limit == 0) {
         return {ReservationStatus::NONE, {}};
     }
@@ -500,15 +508,14 @@ ReservationResult TaskStore::reserveBatch(
         const auto now = std::chrono::system_clock::now();
         // Reservations must be claimable in the same millisecond they are created.
         // A zero timeout would set reservation_until == now and fail `until > now`.
-        const auto effectiveTimeout =
-            reservationTimeout > std::chrono::seconds::zero()
-                ? reservationTimeout
-                : std::chrono::seconds(1);
+        const auto effectiveTimeout = reservationTimeout > std::chrono::seconds::zero()
+                                          ? reservationTimeout
+                                          : std::chrono::seconds(1);
         const auto reservationUntil = now + effectiveTimeout;
         const auto reservationUntilMillis = toUnixMillis(reservationUntil);
 
-        std::string selectSql = std::string("SELECT ") + kFullTaskSelectColumns +
-                                " FROM tasks WHERE state = ?";
+        std::string selectSql =
+            std::string("SELECT ") + kFullTaskSelectColumns + " FROM tasks WHERE state = ?";
         if (ordering == Ordering::FIFO) {
             selectSql += " ORDER BY sequence ASC";
         }
@@ -607,6 +614,7 @@ std::optional<Task> TaskStore::claimReserved(
     std::chrono::seconds visibilityTimeout,
     std::chrono::seconds maxExecutionTime
 ) {
+    std::lock_guard<std::recursive_mutex> lock(dbMutex_);
     const auto now = std::chrono::system_clock::now();
     const auto leaseUntil = now + visibilityTimeout;
     const auto executionDeadline = now + maxExecutionTime;
@@ -674,6 +682,7 @@ std::optional<Task> TaskStore::claimReserved(
 }
 
 std::size_t TaskStore::releaseExpiredReservations() {
+    std::lock_guard<std::recursive_mutex> lock(dbMutex_);
     const auto nowMillis = toUnixMillis(std::chrono::system_clock::now());
 
     const char* sql = R"(

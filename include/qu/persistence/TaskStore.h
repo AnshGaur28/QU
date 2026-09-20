@@ -5,6 +5,7 @@
 
 #include <chrono>
 #include <cstddef>
+#include <mutex>
 #include <optional>
 #include <sqlite3.h>
 #include <string>
@@ -55,6 +56,7 @@ public:
 
 private:
     sqlite3* db = nullptr;
+    mutable std::recursive_mutex dbMutex_;
 
     void createTables();
     Task readTaskFromStatement(sqlite3_stmt* statement) const;
