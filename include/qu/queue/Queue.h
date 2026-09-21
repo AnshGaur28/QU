@@ -27,6 +27,8 @@ public:
 
     std::optional<Task> receive(const std::string& workerId);
 
+    void ack(const std::string& taskId, const std::string& attemptId);
+
     // Visible for tests / metrics.
     std::size_t reservedBufferSize() const;
 

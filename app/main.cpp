@@ -25,6 +25,19 @@ qu::Task makeTask(const std::string& id) {
     return task;
 }
 
+qu::Task makeGroupedTask(
+    const std::string& id,
+    const std::string& groupId,
+    const std::string& dedupeId = ""
+) {
+    qu::Task task;
+    task.id = id;
+    task.queue_id = "test-queue";
+    task.dedupe_id = dedupeId.empty() ? id : dedupeId;
+    task.group_id = groupId;
+    return task;
+}
+
 void expect(bool condition, const std::string& message) {
     if (!condition) {
         throw std::runtime_error("TEST FAILED: " + message);
@@ -89,29 +102,37 @@ void testFifoReceiveOrder(const std::string& dbPath) {
     std::remove(dbPath.c_str());
 
     qu::TaskStore store(dbPath);
-    qu::Queue queue(fifoConfig(), store);
+    auto config = fifoConfig();
+    config.enableMaintenanceThread = false;
+    qu::Queue queue(config, store);
 
+    // Same group: only the head is receivable until ACK.
     queue.enqueue(makeTask("A"));
     queue.enqueue(makeTask("B"));
     queue.enqueue(makeTask("C"));
 
     auto a = queue.receive(kWorker);
-    auto b = queue.receive(kWorker);
-    auto c = queue.receive(kWorker);
-
     expect(a.has_value() && a->id == "A", "FIFO: first receive should be A");
-    expect(b.has_value() && b->id == "B", "FIFO: second receive should be B");
-    expect(c.has_value() && c->id == "C", "FIFO: third receive should be C");
     expect(a->state == qu::TaskState::RUNNING, "FIFO: A should be RUNNING");
     expect(a->attempt_id.has_value(), "FIFO: A should have attempt_id");
     expect(a->claimed_by == std::string(kWorker), "FIFO: A claimed_by worker");
     expect(a->lease_until.has_value(), "FIFO: A has lease_until");
     expect(a->sequence.has_value() && a->sequence.value() == 1, "FIFO: A sequence 1");
-    expect(b->sequence.has_value() && b->sequence.value() == 2, "FIFO: B sequence 2");
-    expect(c->sequence.has_value() && c->sequence.value() == 3, "FIFO: C sequence 3");
     expect(!a->reservation_id.has_value(), "FIFO: reservation cleared after claim");
+    expect(!queue.receive(kWorker).has_value(), "FIFO: B blocked while A RUNNING");
 
-    std::cout << "PASS: FIFO receive order\n";
+    queue.ack(a->id, *a->attempt_id);
+
+    auto b = queue.receive(kWorker);
+    expect(b.has_value() && b->id == "B", "FIFO: second receive should be B");
+    expect(b->sequence.has_value() && b->sequence.value() == 2, "FIFO: B sequence 2");
+    queue.ack(b->id, *b->attempt_id);
+
+    auto c = queue.receive(kWorker);
+    expect(c.has_value() && c->id == "C", "FIFO: third receive should be C");
+    expect(c->sequence.has_value() && c->sequence.value() == 3, "FIFO: C sequence 3");
+
+    std::cout << "PASS: FIFO receive order (group head + ack)\n";
 }
 
 void testRestartRecovery(const std::string& dbPath) {
@@ -121,17 +142,21 @@ void testRestartRecovery(const std::string& dbPath) {
         qu::TaskStore store(dbPath);
         auto config = fifoConfig();
         config.reservationTimeout = std::chrono::seconds(1);
+        config.enableMaintenanceThread = false;
         qu::Queue queue(config, store);
-        queue.enqueue(makeTask("A"));
-        queue.enqueue(makeTask("B"));
-        queue.enqueue(makeTask("C"));
+        // Different groups → all three heads can be RESERVED concurrently.
+        queue.enqueue(makeGroupedTask("A", "g1"));
+        queue.enqueue(makeGroupedTask("B", "g2"));
+        queue.enqueue(makeGroupedTask("C", "g3"));
         // Leave A,B,C RESERVED by this dying instance.
     }
 
     std::this_thread::sleep_for(std::chrono::milliseconds(1100));
 
     qu::TaskStore store(dbPath);
-    qu::Queue queue(fifoConfig(), store);
+    auto config = fifoConfig();
+    config.enableMaintenanceThread = false;
+    qu::Queue queue(config, store);
 
     auto a = queue.receive(kWorker);
     auto b = queue.receive(kWorker);
@@ -150,6 +175,7 @@ void testCapacityLimit(const std::string& dbPath) {
     qu::TaskStore store(dbPath);
     auto config = fifoConfig();
     config.maxQueueSize = 2;
+    config.enableMaintenanceThread = false;
     qu::Queue queue(config, store);
 
     queue.enqueue(makeTask("A"));
@@ -175,9 +201,11 @@ void testReceiveMarksRunningAndSkipsOnRestart(const std::string& dbPath) {
         qu::TaskStore store(dbPath);
         auto config = fifoConfig();
         config.reservationTimeout = std::chrono::seconds(1);
+        config.enableMaintenanceThread = false;
         qu::Queue queue(config, store);
-        queue.enqueue(makeTask("A"));
-        queue.enqueue(makeTask("B"));
+        // Separate groups so B can stay RESERVED while A is RUNNING.
+        queue.enqueue(makeGroupedTask("A", "g1"));
+        queue.enqueue(makeGroupedTask("B", "g2"));
 
         auto a = queue.receive(kWorker);
         expect(a.has_value() && a->id == "A", "receive: got A");
@@ -194,7 +222,9 @@ void testReceiveMarksRunningAndSkipsOnRestart(const std::string& dbPath) {
     std::this_thread::sleep_for(std::chrono::milliseconds(1100));
 
     qu::TaskStore store(dbPath);
-    qu::Queue queue(fifoConfig(), store);
+    auto config = fifoConfig();
+    config.enableMaintenanceThread = false;
+    qu::Queue queue(config, store);
 
     auto next = queue.receive(kWorker);
     expect(next.has_value() && next->id == "B", "restart: only B recovered");
@@ -207,7 +237,9 @@ void testDuplicateIdRejected(const std::string& dbPath) {
     std::remove(dbPath.c_str());
 
     qu::TaskStore store(dbPath);
-    qu::Queue queue(fifoConfig(), store);
+    auto config = fifoConfig();
+    config.enableMaintenanceThread = false;
+    qu::Queue queue(config, store);
 
     queue.enqueue(makeTask("A"));
 
@@ -221,7 +253,17 @@ void testDuplicateIdRejected(const std::string& dbPath) {
     expect(rejected, "duplicate id should be rejected");
     expect(store.countQueued() == 1, "duplicate id: only one queued row");
 
-    std::cout << "PASS: duplicate task id rejected\n";
+    // Same dedupe_id, different task id → enqueue dedupe path.
+    bool dedupeRejected = false;
+    try {
+        queue.enqueue(makeGroupedTask("A2", "test-group", "A"));
+    } catch (const std::runtime_error&) {
+        dedupeRejected = true;
+    }
+    expect(dedupeRejected, "duplicate dedupe_id should be rejected");
+    expect(store.countQueued() == 1, "dedupe: still one queued row");
+
+    std::cout << "PASS: duplicate task id / dedupe_id rejected\n";
 }
 
 void testEnqueueDoesNotBufferPending(const std::string& dbPath) {
@@ -231,13 +273,15 @@ void testEnqueueDoesNotBufferPending(const std::string& dbPath) {
     auto config = fifoConfig();
     config.prefetchSize = 1;
     config.prefetchLowWaterMark = 0;
+    config.enableMaintenanceThread = false;
     qu::Queue queue(config, store);
 
-    queue.enqueue(makeTask("A"));
-    queue.enqueue(makeTask("B"));
+    // Separate groups so both are eligible; prefetch still limits buffer to 1.
+    queue.enqueue(makeGroupedTask("A", "g1"));
+    queue.enqueue(makeGroupedTask("B", "g2"));
 
-    // Prefetch size 1: only one RESERVED in buffer; the other stays PENDING in DB.
     expect(store.countQueued() == 2, "buffer: both tasks queued in DB");
+    expect(queue.reservedBufferSize() == 1, "buffer: only one RESERVED locally");
     auto first = queue.receive(kWorker);
     expect(first.has_value() && first->id == "A", "buffer: first claimed is A");
     auto second = queue.receive(kWorker);
@@ -253,10 +297,11 @@ void testStaleReservationDiscarded(const std::string& dbPath) {
     auto config = fifoConfig();
     config.reservationTimeout = std::chrono::seconds(1);
     config.prefetchLowWaterMark = 25;
+    config.enableMaintenanceThread = false;
     qu::Queue queue(config, store);
 
-    queue.enqueue(makeTask("A"));
-    queue.enqueue(makeTask("B"));
+    queue.enqueue(makeGroupedTask("A", "g1"));
+    queue.enqueue(makeGroupedTask("B", "g2"));
 
     std::this_thread::sleep_for(std::chrono::milliseconds(1100));
 
@@ -291,13 +336,17 @@ void testMaintenanceReapsExpiredWithoutReceive(const std::string& dbPath) {
     config.enableMaintenanceRefill = false; // isolate reaper from prefetch
     qu::Queue queue(config, store);
 
-    queue.enqueue(makeTask("A"));
-    queue.enqueue(makeTask("B"));
+    // Two group heads so both start RESERVED and can expire together.
+    queue.enqueue(makeGroupedTask("A", "g1"));
+    queue.enqueue(makeGroupedTask("B", "g2"));
 
-    // Enqueue still event-refills once; tasks should be RESERVED.
     expect(
         store.findById("A")->state == qu::TaskState::RESERVED,
         "maint-reap: A starts RESERVED"
+    );
+    expect(
+        store.findById("B")->state == qu::TaskState::RESERVED,
+        "maint-reap: B starts RESERVED"
     );
 
     // No receive — only the background reaper should return rows to PENDING.
@@ -329,8 +378,8 @@ void testMaintenanceRefillsAfterExpiry(const std::string& dbPath) {
     config.enableMaintenanceRefill = true;
     qu::Queue queue(config, store);
 
-    queue.enqueue(makeTask("A"));
-    queue.enqueue(makeTask("B"));
+    queue.enqueue(makeGroupedTask("A", "g1"));
+    queue.enqueue(makeGroupedTask("B", "g2"));
 
     const auto initialA = store.findById("A");
     expect(initialA.has_value() && initialA->reservation_id.has_value(), "maint-refill: A reserved");
@@ -357,6 +406,78 @@ void testMaintenanceRefillsAfterExpiry(const std::string& dbPath) {
     std::cout << "PASS: maintenance refills buffer after reservation expiry\n";
 }
 
+void testFifoAckUnblocksGroup(const std::string& dbPath) {
+    std::remove(dbPath.c_str());
+
+    qu::TaskStore store(dbPath);
+    auto config = fifoConfig();
+    config.enableMaintenanceThread = false;
+    qu::Queue queue(config, store);
+
+    queue.enqueue(makeGroupedTask("A", "g1"));
+    queue.enqueue(makeGroupedTask("B", "g1"));
+    queue.enqueue(makeGroupedTask("X", "g2"));
+
+    auto a = queue.receive(kWorker);
+    expect(a.has_value() && a->id == "A", "ack-fifo: first is A");
+    expect(a->attempt_id.has_value(), "ack-fifo: A has attempt_id");
+
+    auto x = queue.receive(kWorker);
+    expect(x.has_value() && x->id == "X", "ack-fifo: X from other group receivable");
+
+    auto blocked = queue.receive(kWorker);
+    expect(!blocked.has_value(), "ack-fifo: B blocked while A RUNNING");
+
+    queue.ack(a->id, *a->attempt_id);
+
+    auto persistedA = store.findById("A");
+    expect(
+        persistedA.has_value() && persistedA->state == qu::TaskState::SUCCESS,
+        "ack-fifo: A is SUCCESS"
+    );
+
+    auto b = queue.receive(kWorker);
+    expect(b.has_value() && b->id == "B", "ack-fifo: B after A ack");
+
+    queue.ack(b->id, *b->attempt_id);
+    queue.ack(x->id, *x->attempt_id);
+
+    std::cout << "PASS: FIFO ack unblocks group; cross-group concurrent\n";
+}
+
+void testAckIdempotent(const std::string& dbPath) {
+    std::remove(dbPath.c_str());
+
+    qu::TaskStore store(dbPath);
+    auto config = fifoConfig();
+    config.enableMaintenanceThread = false;
+    qu::Queue queue(config, store);
+
+    queue.enqueue(makeGroupedTask("A", "g1"));
+
+    auto a = queue.receive(kWorker);
+    expect(a.has_value(), "idempotent: received A");
+
+    queue.ack(a->id, *a->attempt_id);
+    queue.ack(a->id, *a->attempt_id); // ALREADY_SUCCESS — must not throw
+
+    auto persisted = store.findById("A");
+    expect(
+        persisted.has_value() && persisted->state == qu::TaskState::SUCCESS,
+        "idempotent: still SUCCESS"
+    );
+
+    bool rejected = false;
+    try {
+        queue.ack("missing-task", "any-attempt");
+    } catch (const std::runtime_error&) {
+        rejected = true;
+    }
+    expect(rejected, "idempotent: missing task ack rejected");
+
+    std::cout << "PASS: duplicate ack is idempotent\n";
+}
+
 } // namespace
 
 int main() {
@@ -373,6 +494,8 @@ int main() {
         testStaleReservationDiscarded(dbPath);
         testMaintenanceReapsExpiredWithoutReceive(dbPath);
         testMaintenanceRefillsAfterExpiry(dbPath);
+        testFifoAckUnblocksGroup(dbPath);
+        testAckIdempotent(dbPath);
         std::cout << "All core queue tests passed\n";
         return 0;
     } catch (const std::exception& ex) {

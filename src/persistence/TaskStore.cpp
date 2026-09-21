@@ -462,8 +462,9 @@ void TaskStore::enqueueIfCapacity(Task& task, std::size_t maxQueueSize, Ordering
                 "Failed to prepare count query: " + std::string(sqlite3_errmsg(db))
             );
         }
-        sqlite3_bind_int(countStatement, 1, static_cast<int>(TaskState::PENDING));
-        sqlite3_bind_int(countStatement, 2, static_cast<int>(TaskState::RESERVED));
+        sqlite3_bind_text(countStatement, 1, task.queue_id.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_int(countStatement, 2, static_cast<int>(TaskState::PENDING));
+        sqlite3_bind_int(countStatement, 3, static_cast<int>(TaskState::RESERVED));
         result = sqlite3_step(countStatement);
         if (result != SQLITE_ROW) {
             sqlite3_finalize(countStatement);
@@ -515,6 +516,12 @@ void TaskStore::enqueueIfCapacity(Task& task, std::size_t maxQueueSize, Ordering
                     "Failed to prepare sequence query: " + std::string(sqlite3_errmsg(db))
                 );
             }
+            if (!task.group_id.has_value()) {
+                sqlite3_finalize(sequenceStatement);
+                throw std::runtime_error("FIFO requires group_id for sequence assignment");
+            }
+            sqlite3_bind_text(sequenceStatement, 1, task.queue_id.c_str(), -1, SQLITE_TRANSIENT);
+            sqlite3_bind_text(sequenceStatement, 2, task.group_id->c_str(), -1, SQLITE_TRANSIENT);
             result = sqlite3_step(sequenceStatement);
             if (result != SQLITE_ROW) {
                 sqlite3_finalize(sequenceStatement);
@@ -600,8 +607,14 @@ ReservationResult TaskStore::reserveBatch(
             throw std::runtime_error(sqlite3_errmsg(db));
         }
 
-        sqlite3_bind_int(selectStatement, 1, static_cast<int>(TaskState::PENDING));
-        sqlite3_bind_int(selectStatement, 2, static_cast<int>(limit));
+        int bindIndex = 1;
+        sqlite3_bind_int(selectStatement, bindIndex++, static_cast<int>(TaskState::PENDING));
+        if (ordering == Ordering::FIFO) {
+            sqlite3_bind_int(selectStatement, bindIndex++, static_cast<int>(TaskState::PENDING));
+            sqlite3_bind_int(selectStatement, bindIndex++, static_cast<int>(TaskState::RESERVED));
+            sqlite3_bind_int(selectStatement, bindIndex++, static_cast<int>(TaskState::RUNNING));
+        }
+        sqlite3_bind_int(selectStatement, bindIndex++, static_cast<int>(limit));
 
         std::vector<Task> selected;
         while ((result = sqlite3_step(selectStatement)) == SQLITE_ROW) {
@@ -791,6 +804,59 @@ std::size_t TaskStore::releaseExpiredReservations() {
     const std::size_t released = static_cast<std::size_t>(sqlite3_changes(db));
     sqlite3_finalize(statement);
     return released;
+}
+
+TaskStore::AckStatus TaskStore::ack(const std::string& taskId, const std::string& attemptId) {
+    std::lock_guard<std::recursive_mutex> lock(dbMutex_);
+    const auto nowMillis = toUnixMillis(std::chrono::system_clock::now());
+
+    const char* sql = R"(
+        UPDATE tasks
+        SET
+            state = ?,
+            finished_at = ?,
+            lease_until = NULL,
+            execution_deadline = NULL
+        WHERE id = ?
+          AND state = ?
+          AND attempt_id = ?;
+    )";
+
+    sqlite3_stmt* statement = nullptr;
+    int result = sqlite3_prepare_v2(db, sql, -1, &statement, nullptr);
+    if (result != SQLITE_OK) {
+        throw std::runtime_error("Failed to prepare ack: " + std::string(sqlite3_errmsg(db)));
+    }
+
+    sqlite3_bind_int(statement, 1, static_cast<int>(TaskState::SUCCESS));
+    sqlite3_bind_int64(statement, 2, nowMillis);
+    sqlite3_bind_text(statement, 3, taskId.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int(statement, 4, static_cast<int>(TaskState::RUNNING));
+    sqlite3_bind_text(statement, 5, attemptId.c_str(), -1, SQLITE_TRANSIENT);
+
+    result = sqlite3_step(statement);
+    if (result != SQLITE_DONE) {
+        std::string error = sqlite3_errmsg(db);
+        sqlite3_finalize(statement);
+        throw std::runtime_error("Failed to ack task: " + error);
+    }
+
+    const int changed = sqlite3_changes(db);
+    sqlite3_finalize(statement);
+
+    if (changed == 1) {
+        return AckStatus::ACKED;
+    }
+
+    // --- D: idempotent path ---
+    auto task = findById(taskId);
+    if (!task.has_value()) {
+        return AckStatus::REJECTED;
+    }
+    if (task->state == TaskState::SUCCESS) {
+        return AckStatus::ALREADY_SUCCESS;
+    }
+    return AckStatus::REJECTED;
 }
 
 } // namespace qu

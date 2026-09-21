@@ -54,6 +54,14 @@ public:
 
     std::size_t releaseExpiredReservations();
 
+    enum class AckStatus {
+        ACKED,           // RUNNING → SUCCESS
+        ALREADY_SUCCESS, // duplicate / lost-ACK retry
+        REJECTED         // wrong state or attempt_id
+    };
+
+    AckStatus ack(const std::string& taskId, const std::string& attemptId);
+
 private:
     sqlite3* db = nullptr;
     mutable std::recursive_mutex dbMutex_;

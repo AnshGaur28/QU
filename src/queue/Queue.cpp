@@ -151,6 +151,25 @@ std::optional<Task> Queue::receive(const std::string& workerId) {
     throw std::runtime_error("receive() exceeded claim attempts — possible reservation loop");
 }
 
+void Queue::ack(const std::string& taskId, const std::string& attemptId) {
+    if (taskId.empty() || attemptId.empty()) {
+        throw std::runtime_error("ack requires taskId and attemptId");
+    }
+
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    const TaskStore::AckStatus status = taskStore.ack(taskId, attemptId);
+    if (status == TaskStore::AckStatus::REJECTED) {
+        throw std::runtime_error("ack rejected for task: " + taskId);
+    }
+
+    // On first SUCCESS, a new group head may become eligible. Pull into remaining
+    // prefetch capacity without waiting for the low-water mark.
+    if (status == TaskStore::AckStatus::ACKED) {
+        checkAndRefill();
+    }
+}
+
 void Queue::recover() {
     std::lock_guard<std::mutex> lock(mutex_);
     taskStore.releaseExpiredReservations();
