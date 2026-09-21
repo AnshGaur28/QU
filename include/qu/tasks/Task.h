@@ -12,6 +12,10 @@ namespace qu {
 struct Task {
     std::string id;
 
+    std::string queue_id;
+    std::string dedupe_id;
+    std::optional<std::string> group_id;
+
     TaskState state = TaskState::INVALID;
 
     std::chrono::system_clock::time_point created_at{};

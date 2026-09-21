@@ -92,6 +92,19 @@ void Queue::enqueue(Task task) {
     if (task.created_at.time_since_epoch().count() == 0) {
         task.created_at = std::chrono::system_clock::now();
     }
+    // check fields required by the queue configuration before saving to the store
+    if (task.queue_id.empty()) {
+        throw std::runtime_error("queue_id is required");
+    }
+    if (task.dedupe_id.empty()) {
+        throw std::runtime_error("dedupe_id is required");
+    }
+    if (config.ordering == Ordering::FIFO && !task.group_id.has_value()) {
+        throw std::runtime_error("FIFO requires group_id");
+    }
+    if (config.ordering == Ordering::NONE) {
+        task.group_id = std::nullopt; // optional: ignore producer group
+    }
 
     std::lock_guard<std::mutex> lock(mutex_);
     taskStore.enqueueIfCapacity(task, config.maxQueueSize, config.ordering);

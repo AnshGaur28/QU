@@ -2,6 +2,7 @@
 #include "qu/queue/Queue.h"
 #include "qu/queue/QueueConfig.h"
 #include "qu/tasks/Task.h"
+#include "qu/util/Uuid.h"
 
 #include <chrono>
 #include <cstdio>
@@ -18,6 +19,9 @@ constexpr const char* kWorker = "worker-1";
 qu::Task makeTask(const std::string& id) {
     qu::Task task;
     task.id = id;
+    task.queue_id = "test-queue";
+    task.dedupe_id = id;
+    task.group_id = "test-group";
     return task;
 }
 
@@ -25,6 +29,51 @@ void expect(bool condition, const std::string& message) {
     if (!condition) {
         throw std::runtime_error("TEST FAILED: " + message);
     }
+}
+
+void testPersistQueueIdentityRoundTrip(const std::string& dbPath) {
+    std::remove(dbPath.c_str());
+
+    qu::TaskStore store(dbPath);
+
+    qu::Task task;
+    task.id = qu::generateUuid();
+    task.queue_id = "orders";
+    task.dedupe_id = "order-123-created";
+    task.group_id = "customer-42";
+    task.state = qu::TaskState::PENDING;
+    task.created_at = std::chrono::system_clock::now();
+
+    store.save(task);
+
+    auto loaded = store.findById(task.id);
+    expect(loaded.has_value(), "persist: task found after save");
+    expect(loaded->queue_id == "orders", "persist: queue_id round-trips");
+    expect(loaded->dedupe_id == "order-123-created", "persist: dedupe_id round-trips");
+    expect(loaded->group_id.has_value() && *loaded->group_id == "customer-42", "persist: group_id round-trips");
+    expect(loaded->state == qu::TaskState::PENDING, "persist: state round-trips");
+
+    qu::Task noGroup = task;
+    noGroup.id = qu::generateUuid();
+    noGroup.dedupe_id = "order-123-updated";
+    noGroup.group_id = std::nullopt;
+    store.save(noGroup);
+
+    auto loadedNoGroup = store.findById(noGroup.id);
+    expect(loadedNoGroup.has_value(), "persist: null group task found");
+    expect(!loadedNoGroup->group_id.has_value(), "persist: null group_id stays nullopt");
+
+    bool duplicateRejected = false;
+    try {
+        qu::Task dup = task;
+        dup.id = qu::generateUuid();
+        store.save(dup);
+    } catch (const std::runtime_error&) {
+        duplicateRejected = true;
+    }
+    expect(duplicateRejected, "persist: UNIQUE(queue_id, dedupe_id) rejects duplicate");
+
+    std::cout << "PASS: queue_id/dedupe_id/group_id persistence round-trip\n";
 }
 
 qu::QueueConfig fifoConfig() {
@@ -314,6 +363,7 @@ int main() {
     const std::string dbPath = "data/qu_test.db";
 
     try {
+        testPersistQueueIdentityRoundTrip(dbPath);
         testFifoReceiveOrder(dbPath);
         testRestartRecovery(dbPath);
         testCapacityLimit(dbPath);

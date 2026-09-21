@@ -24,6 +24,9 @@ std::chrono::system_clock::time_point fromUnixMillis(std::int64_t millis) {
 
 const char* kFullTaskSelectColumns = R"(
     id,
+    queue_id,
+    dedupe_id,
+    group_id,
     state,
     retry_count,
     created_at,
@@ -104,23 +107,37 @@ void TaskStore::createTables() {
     const char* sql = R"(
         CREATE TABLE IF NOT EXISTS tasks (
             id TEXT PRIMARY KEY,
+
+            queue_id TEXT NOT NULL,
+            dedupe_id TEXT NOT NULL,
+            group_id TEXT,
+
             state INTEGER NOT NULL,
             retry_count INTEGER NOT NULL DEFAULT 0,
+
             created_at INTEGER NOT NULL,
             started_at INTEGER,
             finished_at INTEGER,
+
             sequence INTEGER,
+
             reservation_id TEXT,
             reserved_by TEXT,
             reservation_until INTEGER,
+
             attempt_id TEXT,
             claimed_by TEXT,
             lease_until INTEGER,
-            execution_deadline INTEGER
+            execution_deadline INTEGER,
+
+            UNIQUE(queue_id, dedupe_id)
         );
 
-        CREATE INDEX IF NOT EXISTS idx_tasks_pending_sequence
-        ON tasks(state, sequence);
+        CREATE INDEX IF NOT EXISTS idx_tasks_queue_state
+        ON tasks(queue_id, state);
+
+        CREATE INDEX IF NOT EXISTS idx_tasks_fifo
+        ON tasks(queue_id, group_id, sequence);
 
         CREATE INDEX IF NOT EXISTS idx_tasks_reservation
         ON tasks(state, reservation_until);
@@ -141,23 +158,26 @@ void TaskStore::createTables() {
 Task TaskStore::readTaskFromStatement(sqlite3_stmt* statement) const {
     Task task;
     task.id = reinterpret_cast<const char*>(sqlite3_column_text(statement, 0));
-    task.state = static_cast<TaskState>(sqlite3_column_int(statement, 1));
-    task.retry_count = sqlite3_column_int(statement, 2);
-    task.created_at = fromUnixMillis(sqlite3_column_int64(statement, 3));
-    task.started_at = readOptionalTime(statement, 4);
-    task.finished_at = readOptionalTime(statement, 5);
+    task.queue_id = reinterpret_cast<const char*>(sqlite3_column_text(statement, 1));
+    task.dedupe_id = reinterpret_cast<const char*>(sqlite3_column_text(statement, 2));
+    task.group_id = readOptionalText(statement, 3);
+    task.state = static_cast<TaskState>(sqlite3_column_int(statement, 4));
+    task.retry_count = sqlite3_column_int(statement, 5);
+    task.created_at = fromUnixMillis(sqlite3_column_int64(statement, 6));
+    task.started_at = readOptionalTime(statement, 7);
+    task.finished_at = readOptionalTime(statement, 8);
 
-    if (sqlite3_column_type(statement, 6) != SQLITE_NULL) {
-        task.sequence = static_cast<std::uint64_t>(sqlite3_column_int64(statement, 6));
+    if (sqlite3_column_type(statement, 9) != SQLITE_NULL) {
+        task.sequence = static_cast<std::uint64_t>(sqlite3_column_int64(statement, 9));
     }
 
-    task.reservation_id = readOptionalText(statement, 7);
-    task.reserved_by = readOptionalText(statement, 8);
-    task.reservation_until = readOptionalTime(statement, 9);
-    task.attempt_id = readOptionalText(statement, 10);
-    task.claimed_by = readOptionalText(statement, 11);
-    task.lease_until = readOptionalTime(statement, 12);
-    task.execution_deadline = readOptionalTime(statement, 13);
+    task.reservation_id = readOptionalText(statement, 10);
+    task.reserved_by = readOptionalText(statement, 11);
+    task.reservation_until = readOptionalTime(statement, 12);
+    task.attempt_id = readOptionalText(statement, 13);
+    task.claimed_by = readOptionalText(statement, 14);
+    task.lease_until = readOptionalTime(statement, 15);
+    task.execution_deadline = readOptionalTime(statement, 16);
     return task;
 }
 
@@ -165,11 +185,25 @@ void TaskStore::save(const Task& task) {
     std::lock_guard<std::recursive_mutex> lock(dbMutex_);
     const char* sql = R"(
         INSERT INTO tasks (
-            id, state, retry_count, created_at, started_at, finished_at, sequence,
-            reservation_id, reserved_by, reservation_until,
-            attempt_id, claimed_by, lease_until, execution_deadline
+            id,
+            queue_id,
+            dedupe_id,
+            group_id,
+            state,
+            retry_count,
+            created_at,
+            started_at,
+            finished_at,
+            sequence,
+            reservation_id,
+            reserved_by,
+            reservation_until,
+            attempt_id,
+            claimed_by,
+            lease_until,
+            execution_deadline
         )
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
     )";
 
     sqlite3_stmt* statement = nullptr;
@@ -179,23 +213,26 @@ void TaskStore::save(const Task& task) {
     }
 
     sqlite3_bind_text(statement, 1, task.id.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_int(statement, 2, static_cast<int>(task.state));
-    sqlite3_bind_int(statement, 3, task.retry_count);
-    sqlite3_bind_int64(statement, 4, toUnixMillis(task.created_at));
-    bindOptionalTime(statement, 5, task.started_at);
-    bindOptionalTime(statement, 6, task.finished_at);
+    sqlite3_bind_text(statement, 2, task.queue_id.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(statement, 3, task.dedupe_id.c_str(), -1, SQLITE_TRANSIENT);
+    bindOptionalText(statement, 4, task.group_id);
+    sqlite3_bind_int(statement, 5, static_cast<int>(task.state));
+    sqlite3_bind_int(statement, 6, task.retry_count);
+    sqlite3_bind_int64(statement, 7, toUnixMillis(task.created_at));
+    bindOptionalTime(statement, 8, task.started_at);
+    bindOptionalTime(statement, 9, task.finished_at);
     if (task.sequence.has_value()) {
-        sqlite3_bind_int64(statement, 7, static_cast<sqlite3_int64>(*task.sequence));
+        sqlite3_bind_int64(statement, 10, static_cast<sqlite3_int64>(*task.sequence));
     } else {
-        sqlite3_bind_null(statement, 7);
+        sqlite3_bind_null(statement, 10);
     }
-    bindOptionalText(statement, 8, task.reservation_id);
-    bindOptionalText(statement, 9, task.reserved_by);
-    bindOptionalTime(statement, 10, task.reservation_until);
-    bindOptionalText(statement, 11, task.attempt_id);
-    bindOptionalText(statement, 12, task.claimed_by);
-    bindOptionalTime(statement, 13, task.lease_until);
-    bindOptionalTime(statement, 14, task.execution_deadline);
+    bindOptionalText(statement, 11, task.reservation_id);
+    bindOptionalText(statement, 12, task.reserved_by);
+    bindOptionalTime(statement, 13, task.reservation_until);
+    bindOptionalText(statement, 14, task.attempt_id);
+    bindOptionalText(statement, 15, task.claimed_by);
+    bindOptionalTime(statement, 16, task.lease_until);
+    bindOptionalTime(statement, 17, task.execution_deadline);
 
     result = sqlite3_step(statement);
     if (result != SQLITE_DONE) {
@@ -414,9 +451,9 @@ void TaskStore::enqueueIfCapacity(Task& task, std::size_t maxQueueSize, Ordering
 
     try {
         const char* countSql = R"(
-            SELECT COUNT(*)
-            FROM tasks
-            WHERE state IN (?, ?);
+            SELECT COUNT(*) FROM tasks
+            WHERE queue_id = ?
+            AND state IN (?, ?);
         )";
         sqlite3_stmt* countStatement = nullptr;
         result = sqlite3_prepare_v2(db, countSql, -1, &countStatement, nullptr);
@@ -440,10 +477,36 @@ void TaskStore::enqueueIfCapacity(Task& task, std::size_t maxQueueSize, Ordering
             throw std::runtime_error("Queue capacity exceeded");
         }
 
+        // checking for dedupe_id uniqueness and rejecting duplicates is done in the same
+        // transaction to avoid race conditions.
+        const char* dedupeSql = R"(
+            SELECT id, state FROM tasks
+            WHERE queue_id = ?
+            AND dedupe_id = ?;
+        )";
+
+        sqlite3_stmt* dedupeStatement = nullptr;
+        result = sqlite3_prepare_v2(db, dedupeSql, -1, &dedupeStatement, nullptr);
+        if (result != SQLITE_OK) {
+            throw std::runtime_error(
+                "Failed to prepare dedupe query: " + std::string(sqlite3_errmsg(db))
+            );
+        }
+        sqlite3_bind_text(dedupeStatement, 1, task.queue_id.c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(dedupeStatement, 2, task.dedupe_id.c_str(), -1, SQLITE_TRANSIENT);
+        result = sqlite3_step(dedupeStatement);
+        if (result == SQLITE_ROW) {
+            sqlite3_finalize(dedupeStatement);
+            throw std::runtime_error("Duplicate dedupe_id: " + task.dedupe_id);
+        }
+        sqlite3_finalize(dedupeStatement);
+
         if (ordering == Ordering::FIFO) {
             const char* sequenceSql = R"(
                 SELECT COALESCE(MAX(sequence), 0) + 1
-                FROM tasks;
+                FROM tasks
+                WHERE queue_id = ?
+                AND group_id = ?;
             )";
             sqlite3_stmt* sequenceStatement = nullptr;
             result = sqlite3_prepare_v2(db, sequenceSql, -1, &sequenceStatement, nullptr);
@@ -457,8 +520,7 @@ void TaskStore::enqueueIfCapacity(Task& task, std::size_t maxQueueSize, Ordering
                 sqlite3_finalize(sequenceStatement);
                 throw std::runtime_error("Failed to generate task sequence");
             }
-            task.sequence =
-                static_cast<std::uint64_t>(sqlite3_column_int64(sequenceStatement, 0));
+            task.sequence = static_cast<std::uint64_t>(sqlite3_column_int64(sequenceStatement, 0));
             sqlite3_finalize(sequenceStatement);
         } else {
             task.sequence = std::nullopt;
@@ -514,10 +576,21 @@ ReservationResult TaskStore::reserveBatch(
         const auto reservationUntil = now + effectiveTimeout;
         const auto reservationUntilMillis = toUnixMillis(reservationUntil);
 
-        std::string selectSql =
-            std::string("SELECT ") + kFullTaskSelectColumns + " FROM tasks WHERE state = ?";
+        std::string selectSql = std::string("SELECT ") + kFullTaskSelectColumns +
+                                " FROM tasks t "
+                                "WHERE t.state = ?";
         if (ordering == Ordering::FIFO) {
-            selectSql += " ORDER BY sequence ASC";
+            selectSql += R"(
+                AND NOT EXISTS (
+                    SELECT 1
+                    FROM tasks earlier
+                    WHERE earlier.queue_id = t.queue_id
+                    AND earlier.group_id = t.group_id
+                    AND earlier.sequence < t.sequence
+                    AND earlier.state IN (?, ?, ?)
+                )
+                ORDER BY t.queue_id, t.group_id, t.sequence ASC
+            )";
         }
         selectSql += " LIMIT ?;";
 
