@@ -39,7 +39,8 @@ const char* kFullTaskSelectColumns = R"(
     attempt_id,
     claimed_by,
     lease_until,
-    execution_deadline
+    execution_deadline,
+    failure_reason
 )";
 
 void bindOptionalText(sqlite3_stmt* statement, int index, const std::optional<std::string>& value) {
@@ -130,6 +131,8 @@ void TaskStore::createTables() {
             lease_until INTEGER,
             execution_deadline INTEGER,
 
+            failure_reason TEXT,
+
             UNIQUE(queue_id, dedupe_id)
         );
 
@@ -178,6 +181,7 @@ Task TaskStore::readTaskFromStatement(sqlite3_stmt* statement) const {
     task.claimed_by = readOptionalText(statement, 14);
     task.lease_until = readOptionalTime(statement, 15);
     task.execution_deadline = readOptionalTime(statement, 16);
+    task.failure_reason = readOptionalText(statement, 17);
     return task;
 }
 
@@ -857,6 +861,89 @@ TaskStore::AckStatus TaskStore::ack(const std::string& taskId, const std::string
         return AckStatus::ALREADY_SUCCESS;
     }
     return AckStatus::REJECTED;
+}
+
+TaskStore::FailStatus TaskStore::failAttempt(
+    const std::string& taskId,
+    const std::string& attemptId,
+    const std::string& reason,
+    int maxRetries,
+    bool enableDLQ
+) {
+    std::lock_guard<std::recursive_mutex> lock(dbMutex_);
+    auto task = findById(taskId);
+    if (!task.has_value() || task->state != TaskState::RUNNING ||
+        task->attempt_id !=
+            attemptId) { // either task not found, or not running, or attempt_id mismatch
+        return FailStatus::REJECTED;
+    }
+    const int nextRetry = task->retry_count + 1;
+
+    TaskState nextState = TaskState::PENDING;
+    FailStatus status = FailStatus::FAILED_RETRY;
+    std::optional<std::chrono::system_clock::time_point> finishedAt;
+
+    if (nextRetry >= maxRetries) {
+        finishedAt = std::chrono::system_clock::now();
+        if (enableDLQ) {
+            nextState = TaskState::DLQ;
+            status = FailStatus::FAILED_DLQ;
+        } else {
+            nextState = TaskState::FAILED;
+            status = FailStatus::FAILED_TERMINAL;
+        }
+    }
+
+    const char* sql = R"(
+        UPDATE tasks
+        SET
+            state = ?,
+            retry_count = ?,
+            failure_reason = ?,
+            finished_at = ?,
+            started_at = NULL,
+            attempt_id = NULL,
+            claimed_by = NULL,
+            lease_until = NULL,
+            execution_deadline = NULL,
+            reservation_id = NULL,
+            reserved_by = NULL,
+            reservation_until = NULL
+        WHERE id = ?
+          AND state = ?
+          AND attempt_id = ?;
+    )";
+
+    sqlite3_stmt* statement = nullptr;
+    int result = sqlite3_prepare_v2(db, sql, -1, &statement, nullptr);
+    if (result != SQLITE_OK) {
+        throw std::runtime_error(
+            "Failed to prepare failAttempt: " + std::string(sqlite3_errmsg(db))
+        );
+    }
+
+    sqlite3_bind_int(statement, 1, static_cast<int>(nextState));
+    sqlite3_bind_int(statement, 2, nextRetry);
+    sqlite3_bind_text(statement, 3, reason.c_str(), -1, SQLITE_TRANSIENT);
+    bindOptionalTime(statement, 4, finishedAt);
+    sqlite3_bind_text(statement, 5, taskId.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int(statement, 6, static_cast<int>(TaskState::RUNNING));
+    sqlite3_bind_text(statement, 7, attemptId.c_str(), -1, SQLITE_TRANSIENT);
+
+    result = sqlite3_step(statement);
+    if (result != SQLITE_DONE) {
+        std::string error = sqlite3_errmsg(db);
+        sqlite3_finalize(statement);
+        throw std::runtime_error("Failed to fail task: " + error);
+    }
+
+    const int changed = sqlite3_changes(db);
+    sqlite3_finalize(statement);
+
+    if (changed != 1) {
+        return FailStatus::REJECTED;
+    }
+    return status;
 }
 
 } // namespace qu

@@ -62,6 +62,16 @@ public:
 
     AckStatus ack(const std::string& taskId, const std::string& attemptId);
 
+    enum class FailStatus { FAILED_RETRY, FAILED_DLQ, FAILED_TERMINAL, REJECTED };
+
+    FailStatus failAttempt(
+        const std::string& taskId,
+        const std::string& attemptId,
+        const std::string& reason,
+        int maxRetries,
+        bool enableDLQ
+    );
+
 private:
     sqlite3* db = nullptr;
     mutable std::recursive_mutex dbMutex_;

@@ -63,7 +63,10 @@ void testPersistQueueIdentityRoundTrip(const std::string& dbPath) {
     expect(loaded.has_value(), "persist: task found after save");
     expect(loaded->queue_id == "orders", "persist: queue_id round-trips");
     expect(loaded->dedupe_id == "order-123-created", "persist: dedupe_id round-trips");
-    expect(loaded->group_id.has_value() && *loaded->group_id == "customer-42", "persist: group_id round-trips");
+    expect(
+        loaded->group_id.has_value() && *loaded->group_id == "customer-42",
+        "persist: group_id round-trips"
+    );
     expect(loaded->state == qu::TaskState::PENDING, "persist: state round-trips");
 
     qu::Task noGroup = task;
@@ -340,14 +343,8 @@ void testMaintenanceReapsExpiredWithoutReceive(const std::string& dbPath) {
     queue.enqueue(makeGroupedTask("A", "g1"));
     queue.enqueue(makeGroupedTask("B", "g2"));
 
-    expect(
-        store.findById("A")->state == qu::TaskState::RESERVED,
-        "maint-reap: A starts RESERVED"
-    );
-    expect(
-        store.findById("B")->state == qu::TaskState::RESERVED,
-        "maint-reap: B starts RESERVED"
-    );
+    expect(store.findById("A")->state == qu::TaskState::RESERVED, "maint-reap: A starts RESERVED");
+    expect(store.findById("B")->state == qu::TaskState::RESERVED, "maint-reap: B starts RESERVED");
 
     // No receive — only the background reaper should return rows to PENDING.
     waitUntil(
@@ -382,7 +379,9 @@ void testMaintenanceRefillsAfterExpiry(const std::string& dbPath) {
     queue.enqueue(makeGroupedTask("B", "g2"));
 
     const auto initialA = store.findById("A");
-    expect(initialA.has_value() && initialA->reservation_id.has_value(), "maint-refill: A reserved");
+    expect(
+        initialA.has_value() && initialA->reservation_id.has_value(), "maint-refill: A reserved"
+    );
     const std::string oldReservationId = *initialA->reservation_id;
 
     // Same maintenance tick reaps then refills, so we may never observe PENDING.
@@ -400,7 +399,9 @@ void testMaintenanceRefillsAfterExpiry(const std::string& dbPath) {
 
     auto first = queue.receive(kWorker);
     auto second = queue.receive(kWorker);
-    expect(first.has_value() && second.has_value(), "maint-refill: can claim after background refill");
+    expect(
+        first.has_value() && second.has_value(), "maint-refill: can claim after background refill"
+    );
     expect(first->id == "A" && second->id == "B", "maint-refill: FIFO preserved");
 
     std::cout << "PASS: maintenance refills buffer after reservation expiry\n";
@@ -478,6 +479,52 @@ void testAckIdempotent(const std::string& dbPath) {
     std::cout << "PASS: duplicate ack is idempotent\n";
 }
 
+void testFailRetriesSameGroupHead(const std::string& dbPath) {
+    std::remove(dbPath.c_str());
+
+    qu::TaskStore store(dbPath);
+    auto config = fifoConfig();
+    config.enableMaintenanceThread = false;
+    config.maxRetries = 3;
+    qu::Queue queue(config, store);
+
+    queue.enqueue(makeGroupedTask("A", "g1"));
+    queue.enqueue(makeGroupedTask("B", "g1"));
+
+    auto first = queue.receive(kWorker);
+    expect(first.has_value() && first->id == "A", "fail-retry: first receive is A");
+    expect(first->attempt_id.has_value(), "fail-retry: A has attempt_id");
+
+    queue.fail(first->id, *first->attempt_id, "boom");
+
+    auto persisted = store.findById("A");
+    expect(
+        persisted.has_value() &&
+            persisted->state == qu::TaskState::RESERVED, // reserved immediately after fail as queue
+                                                         // reached prefetch low-water mark
+        "fail-retry: A is reserved again for redelivery"
+    );
+    expect(persisted->retry_count == 1, "fail-retry: retry_count is 1");
+    expect(
+        persisted->failure_reason.has_value() && *persisted->failure_reason == "boom",
+        "fail-retry: reason stored"
+    );
+
+    auto second = queue.receive(kWorker);
+    expect(second.has_value() && second->id == "A", "fail-retry: A is redelivered, not B");
+    expect(
+        second->attempt_id.has_value() && *second->attempt_id != *first->attempt_id,
+        "fail-retry: new attempt_id"
+    );
+
+    queue.ack(second->id, *second->attempt_id);
+
+    auto b = queue.receive(kWorker);
+    expect(b.has_value() && b->id == "B", "fail-retry: B after A succeeds");
+
+    std::cout << "PASS: fail retries the same group head\n";
+}
+
 } // namespace
 
 int main() {
@@ -496,6 +543,7 @@ int main() {
         testMaintenanceRefillsAfterExpiry(dbPath);
         testFifoAckUnblocksGroup(dbPath);
         testAckIdempotent(dbPath);
+        testFailRetriesSameGroupHead(dbPath);
         std::cout << "All core queue tests passed\n";
         return 0;
     } catch (const std::exception& ex) {

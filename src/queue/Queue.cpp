@@ -170,6 +170,27 @@ void Queue::ack(const std::string& taskId, const std::string& attemptId) {
     }
 }
 
+void Queue::fail(
+    const std::string& taskId,
+    const std::string& attemptId,
+    const std::string& reason
+) {
+    if (taskId.empty() || attemptId.empty()) {
+        throw std::runtime_error("fail requires taskId and attemptId");
+    }
+
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    const TaskStore::FailStatus status =
+        taskStore.failAttempt(taskId, attemptId, reason, config.maxRetries, config.enableDLQ);
+    if (status == TaskStore::FailStatus::REJECTED) {
+        throw std::runtime_error("fail rejected for task: " + taskId);
+    }
+
+    // Retry returns the head to PENDING. DLQ/FAILED frees the next group message.
+    checkAndRefill();
+}
+
 void Queue::recover() {
     std::lock_guard<std::mutex> lock(mutex_);
     taskStore.releaseExpiredReservations();

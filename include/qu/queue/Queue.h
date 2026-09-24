@@ -29,6 +29,8 @@ public:
 
     void ack(const std::string& taskId, const std::string& attemptId);
 
+    void fail(const std::string& taskId, const std::string& attemptId, const std::string& reason);
+
     // Visible for tests / metrics.
     std::size_t reservedBufferSize() const;
 

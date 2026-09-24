@@ -39,6 +39,8 @@ struct Task {
     std::optional<std::string> reserved_by;
 
     std::optional<std::chrono::system_clock::time_point> reservation_until;
+
+    std::optional<std::string> failure_reason;
 };
 
 } // namespace qu
