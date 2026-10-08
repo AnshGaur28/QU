@@ -72,6 +72,16 @@ public:
         bool enableDLQ
     );
 
+    std::size_t releaseExpiredLeases(int maxRetries, bool enableDLQ);
+
+    enum class HeartbeatStatus { EXTENDED, REJECTED };
+
+    HeartbeatStatus heartbeat(
+        const std::string& taskId,
+        const std::string& attemptId,
+        std::chrono::seconds extension
+    );
+
 private:
     sqlite3* db = nullptr;
     mutable std::recursive_mutex dbMutex_;

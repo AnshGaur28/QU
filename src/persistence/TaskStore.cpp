@@ -946,4 +946,115 @@ TaskStore::FailStatus TaskStore::failAttempt(
     return status;
 }
 
+std::size_t TaskStore::releaseExpiredLeases(int maxRetries, bool enableDLQ) {
+    std::lock_guard<std::recursive_mutex> lock(dbMutex_);
+    const auto nowMillis = toUnixMillis(std::chrono::system_clock::now());
+    const TaskState terminal = enableDLQ ? TaskState::DLQ : TaskState::FAILED;
+
+    const char* sql = R"(
+        UPDATE tasks
+        SET
+            retry_count = retry_count + 1,
+            failure_reason = CASE
+                WHEN execution_deadline IS NOT NULL AND execution_deadline <= ? THEN 'execution deadline exceeded'
+                ELSE 'lease expired'
+            END,
+            state = CASE
+                WHEN retry_count + 1 >= ? THEN ?
+                ELSE ?
+            END,
+            finished_at = CASE
+                WHEN retry_count + 1 >= ? THEN ?
+                ELSE NULL
+            END,
+            started_at = NULL,
+            attempt_id = NULL,
+            claimed_by = NULL,
+            lease_until = NULL,
+            execution_deadline = NULL,
+            reservation_id = NULL,
+            reserved_by = NULL,
+            reservation_until = NULL
+        WHERE state = ?
+          AND (
+                (lease_until IS NOT NULL AND lease_until <= ?)
+                OR (execution_deadline IS NOT NULL AND execution_deadline <= ?)
+          );
+    )";
+
+    sqlite3_stmt* statement = nullptr;
+    int result = sqlite3_prepare_v2(db, sql, -1, &statement, nullptr);
+    if (result != SQLITE_OK) {
+        throw std::runtime_error(
+            "Failed to prepare releaseExpiredLeases: " + std::string(sqlite3_errmsg(db))
+        );
+    }
+
+    sqlite3_bind_int64(statement, 1, nowMillis);
+    sqlite3_bind_int(statement, 2, maxRetries);
+    sqlite3_bind_int(statement, 3, static_cast<int>(terminal));
+    sqlite3_bind_int(statement, 4, static_cast<int>(TaskState::PENDING));
+    sqlite3_bind_int(statement, 5, maxRetries);
+    sqlite3_bind_int64(statement, 6, nowMillis);
+    sqlite3_bind_int(statement, 7, static_cast<int>(TaskState::RUNNING));
+    sqlite3_bind_int64(statement, 8, nowMillis);
+    sqlite3_bind_int64(statement, 9, nowMillis);
+
+    result = sqlite3_step(statement);
+    if (result != SQLITE_DONE) {
+        std::string error = sqlite3_errmsg(db);
+        sqlite3_finalize(statement);
+        throw std::runtime_error("Failed to release expired leases: " + error);
+    }
+
+    const std::size_t released = static_cast<std::size_t>(sqlite3_changes(db));
+    sqlite3_finalize(statement);
+    return released;
+}
+
+TaskStore::HeartbeatStatus TaskStore::heartbeat(
+    const std::string& taskId,
+    const std::string& attemptId,
+    std::chrono::seconds extension
+) {
+    std::lock_guard<std::recursive_mutex> lock(dbMutex_);
+    const auto now = std::chrono::system_clock::now();
+    const auto nowMillis = toUnixMillis(now);
+    const auto candidate = toUnixMillis(now + extension);
+
+    const char* sql = R"(
+        UPDATE tasks
+        SET lease_until = MIN(?, execution_deadline)
+        WHERE id = ?
+          AND state = ?
+          AND attempt_id = ?
+          AND lease_until > ?
+          AND execution_deadline > ?;
+    )";
+
+    sqlite3_stmt* statement = nullptr;
+    int result = sqlite3_prepare_v2(db, sql, -1, &statement, nullptr);
+    if (result != SQLITE_OK) {
+        throw std::runtime_error("Failed to prepare heartbeat: " + std::string(sqlite3_errmsg(db)));
+    }
+
+    sqlite3_bind_int64(statement, 1, candidate);
+    sqlite3_bind_text(statement, 2, taskId.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int(statement, 3, static_cast<int>(TaskState::RUNNING));
+    sqlite3_bind_text(statement, 4, attemptId.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int64(statement, 5, nowMillis);
+    sqlite3_bind_int64(statement, 6, nowMillis);
+
+    result = sqlite3_step(statement);
+    if (result != SQLITE_DONE) {
+        std::string error = sqlite3_errmsg(db);
+        sqlite3_finalize(statement);
+        throw std::runtime_error("Failed to heartbeat task: " + error);
+    }
+
+    const int changed = sqlite3_changes(db);
+    sqlite3_finalize(statement);
+    return changed == 1 ? HeartbeatStatus::EXTENDED : HeartbeatStatus::REJECTED;
+}
+
 } // namespace qu

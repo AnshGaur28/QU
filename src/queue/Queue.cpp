@@ -63,6 +63,7 @@ void Queue::maintenanceLoop() {
 
 void Queue::runMaintenanceOnce() {
     removeExpiredLocalReservations();
+    taskStore.releaseExpiredLeases(config.maxRetries, config.enableDLQ);
     if (config.enableMaintenanceRefill) {
         checkAndRefill();
     }
@@ -191,9 +192,34 @@ void Queue::fail(
     checkAndRefill();
 }
 
+void Queue::heartbeat(const std::string& taskId, const std::string& attemptId) {
+    heartbeat(taskId, attemptId, config.visibilityTimeout);
+}
+
+void Queue::heartbeat(
+    const std::string& taskId,
+    const std::string& attemptId,
+    std::chrono::seconds extension
+) {
+    if (taskId.empty() || attemptId.empty()) {
+        throw std::runtime_error("heartbeat requires taskId and attemptId");
+    }
+    if (extension <= std::chrono::seconds::zero()) {
+        throw std::runtime_error("heartbeat extension must be positive");
+    }
+
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    const TaskStore::HeartbeatStatus status = taskStore.heartbeat(taskId, attemptId, extension);
+    if (status == TaskStore::HeartbeatStatus::REJECTED) {
+        throw std::runtime_error("heartbeat rejected for task: " + taskId);
+    }
+}
+
 void Queue::recover() {
     std::lock_guard<std::mutex> lock(mutex_);
     taskStore.releaseExpiredReservations();
+    taskStore.releaseExpiredLeases(config.maxRetries, config.enableDLQ);
     pendingTasks.clear();
     refill();
 }

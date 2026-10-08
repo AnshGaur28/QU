@@ -525,6 +525,167 @@ void testFailRetriesSameGroupHead(const std::string& dbPath) {
     std::cout << "PASS: fail retries the same group head\n";
 }
 
+void testLeaseExpiryReturnsToPending(const std::string& dbPath) {
+    std::remove(dbPath.c_str());
+
+    qu::TaskStore store(dbPath);
+    auto config = fifoConfig();
+    config.visibilityTimeout = std::chrono::seconds(1);
+    config.maxExecutionTime = std::chrono::seconds(30);
+    config.maintenanceInterval = std::chrono::milliseconds(100);
+    config.enableMaintenanceThread = true;
+    config.enableMaintenanceRefill = false;
+    config.maxRetries = 3;
+    qu::Queue queue(config, store);
+
+    queue.enqueue(makeGroupedTask("A", "g1"));
+    auto claimed = queue.receive(kWorker);
+    expect(claimed.has_value() && claimed->attempt_id.has_value(), "lease-reap: claimed A");
+
+    waitUntil(
+        [&] {
+            auto task = store.findById("A");
+            return task && task->state == qu::TaskState::PENDING && task->retry_count == 1 &&
+                   !task->attempt_id.has_value() && task->failure_reason.has_value() &&
+                   *task->failure_reason == "lease expired";
+        },
+        "lease-reap: expired RUNNING returns to PENDING"
+    );
+
+    auto again = queue.receive(kWorker);
+    expect(again.has_value() && again->id == "A", "lease-reap: A is redelivered");
+    expect(
+        again->attempt_id.has_value() && *again->attempt_id != *claimed->attempt_id,
+        "lease-reap: new attempt"
+    );
+
+    std::cout << "PASS: expired lease returns task to PENDING\n";
+}
+
+void testLeaseExpiryMovesToDlq(const std::string& dbPath) {
+    std::remove(dbPath.c_str());
+
+    qu::TaskStore store(dbPath);
+    auto config = fifoConfig();
+    config.visibilityTimeout = std::chrono::seconds(1);
+    config.maxExecutionTime = std::chrono::seconds(30);
+    config.maintenanceInterval = std::chrono::milliseconds(100);
+    config.enableMaintenanceThread = true;
+    config.enableMaintenanceRefill = false;
+    config.maxRetries = 1;
+    config.enableDLQ = true;
+    qu::Queue queue(config, store);
+
+    queue.enqueue(makeGroupedTask("A", "g1"));
+    auto claimed = queue.receive(kWorker);
+    expect(claimed.has_value(), "lease-dlq: claimed A");
+
+    waitUntil(
+        [&] {
+            auto task = store.findById("A");
+            return task && task->state == qu::TaskState::DLQ && task->retry_count == 1;
+        },
+        "lease-dlq: exhausted lease moves to DLQ"
+    );
+    expect(!queue.receive(kWorker).has_value(), "lease-dlq: DLQ task is not redelivered");
+
+    std::cout << "PASS: exhausted lease moves task to DLQ\n";
+}
+
+void testExecutionDeadlineReapedWhileLeaseRemains(const std::string& dbPath) {
+    std::remove(dbPath.c_str());
+
+    qu::TaskStore store(dbPath);
+    auto config = fifoConfig();
+    config.visibilityTimeout = std::chrono::seconds(30);
+    config.maxExecutionTime = std::chrono::seconds(1);
+    config.maintenanceInterval = std::chrono::milliseconds(100);
+    config.enableMaintenanceThread = true;
+    config.enableMaintenanceRefill = false;
+    config.maxRetries = 3;
+    qu::Queue queue(config, store);
+
+    queue.enqueue(makeGroupedTask("A", "g1"));
+    auto claimed = queue.receive(kWorker);
+    expect(claimed.has_value() && claimed->lease_until.has_value(), "deadline-reap: claimed A");
+
+    waitUntil(
+        [&] {
+            auto task = store.findById("A");
+            return task && task->state == qu::TaskState::PENDING && task->retry_count == 1 &&
+                   task->failure_reason.has_value() &&
+                   *task->failure_reason == "execution deadline exceeded";
+        },
+        "deadline-reap: execution_deadline releases a live lease"
+    );
+
+    std::cout << "PASS: execution deadline releases a task whose lease is still ahead\n";
+}
+
+void testHeartbeatExtendsLease(const std::string& dbPath) {
+    std::remove(dbPath.c_str());
+
+    qu::TaskStore store(dbPath);
+    auto config = fifoConfig();
+    config.visibilityTimeout = std::chrono::seconds(30);
+    config.maxExecutionTime = std::chrono::seconds(120);
+    config.enableMaintenanceThread = false;
+    qu::Queue queue(config, store);
+
+    queue.enqueue(makeGroupedTask("A", "g1"));
+    auto claimed = queue.receive(kWorker);
+    expect(claimed.has_value() && claimed->lease_until.has_value(), "heartbeat: claimed A");
+
+    queue.heartbeat(claimed->id, *claimed->attempt_id, std::chrono::seconds(45));
+
+    auto persisted = store.findById("A");
+    expect(
+        persisted.has_value() && persisted->state == qu::TaskState::RUNNING,
+        "heartbeat: still RUNNING"
+    );
+    expect(persisted->attempt_id == claimed->attempt_id, "heartbeat: same attempt");
+    expect(
+        persisted->lease_until.has_value() && *persisted->lease_until > *claimed->lease_until,
+        "heartbeat: lease moved forward"
+    );
+
+    std::cout << "PASS: heartbeat extends lease_until\n";
+}
+
+void testHeartbeatRejectedAfterExpiry(const std::string& dbPath) {
+    std::remove(dbPath.c_str());
+
+    qu::TaskStore store(dbPath);
+    auto config = fifoConfig();
+    config.visibilityTimeout = std::chrono::seconds(1);
+    config.maxExecutionTime = std::chrono::seconds(30);
+    config.enableMaintenanceThread = false;
+    qu::Queue queue(config, store);
+
+    queue.enqueue(makeGroupedTask("A", "g1"));
+    auto claimed = queue.receive(kWorker);
+    expect(claimed.has_value() && claimed->attempt_id.has_value(), "heartbeat-expire: claimed A");
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+
+    bool rejected = false;
+    try {
+        queue.heartbeat(claimed->id, *claimed->attempt_id, std::chrono::seconds(30));
+    } catch (const std::runtime_error&) {
+        rejected = true;
+    }
+    expect(rejected, "heartbeat-expire: late heartbeat rejected");
+
+    auto persisted = store.findById("A");
+    expect(
+        persisted.has_value() && persisted->state == qu::TaskState::RUNNING &&
+            persisted->attempt_id == claimed->attempt_id,
+        "heartbeat-expire: row unchanged while reaper is off"
+    );
+
+    std::cout << "PASS: heartbeat after lease expiry is rejected\n";
+}
+
 } // namespace
 
 int main() {
@@ -544,6 +705,11 @@ int main() {
         testFifoAckUnblocksGroup(dbPath);
         testAckIdempotent(dbPath);
         testFailRetriesSameGroupHead(dbPath);
+        testLeaseExpiryReturnsToPending(dbPath);
+        testLeaseExpiryMovesToDlq(dbPath);
+        testExecutionDeadlineReapedWhileLeaseRemains(dbPath);
+        testHeartbeatExtendsLease(dbPath);
+        testHeartbeatRejectedAfterExpiry(dbPath);
         std::cout << "All core queue tests passed\n";
         return 0;
     } catch (const std::exception& ex) {

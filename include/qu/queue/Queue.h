@@ -31,6 +31,14 @@ public:
 
     void fail(const std::string& taskId, const std::string& attemptId, const std::string& reason);
 
+    void heartbeat(const std::string& taskId, const std::string& attemptId);
+
+    void heartbeat(
+        const std::string& taskId,
+        const std::string& attemptId,
+        std::chrono::seconds extension
+    );
+
     // Visible for tests / metrics.
     std::size_t reservedBufferSize() const;
 
