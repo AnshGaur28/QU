@@ -3,11 +3,11 @@
 Durable in-process task queue (C++20 + SQLite).
 
 **Version:** V1  
-**Phase:** 3 — Queue Engine
+**Phase:** 4 — Service / API
 
 QU persists tasks to SQLite and keeps a **bounded local buffer of RESERVED tasks**.
 
-Ownership: `PENDING → RESERVED (QU node) → RUNNING (worker)`.
+Ownership: `PENDING → RESERVED (QU node) → RUNNING (worker) → SUCCESS`, or back to `PENDING` / `FAILED` / `DLQ`.
 
 ## Docs
 
@@ -17,16 +17,19 @@ Ownership: `PENDING → RESERVED (QU node) → RUNNING (worker)`.
 | [SPEC.md](SPEC.md) | Architecture, invariants, APIs |
 | [ROADMAP.md](ROADMAP.md) | Phases and progress |
 
-## What’s working (Phase 3)
+## What’s working (Phase 3 engine)
 
 - `enqueue()` — durable `PENDING`, then refill reserved buffer
 - `reserveBatch()` — atomic prefetch into local deque (`≤ prefetchSize`)
 - `receive(workerId)` — atomic `claimReserved` (`RESERVED → RUNNING`)
-- Reservation expiry reaper + local buffer cleanup
+- `ack()` — `RUNNING → SUCCESS`, idempotent for the same attempt
+- `fail()` — retry, or `FAILED` / `DLQ` when `maxRetries` is spent
+- `heartbeat()` — extends `lease_until` up to `execution_deadline` while the claim is valid
+- Reservation expiry and running-lease reaper, including the execution deadline
 - Backpressure via `maxQueueSize` on `PENDING + RESERVED`
 - Ordering: `FIFO` or `NONE`
 
-Not yet: completion ACK/FAIL, RUNNING lease reaper/heartbeat, workers, HTTP API.
+Not yet: HTTP API, worker runtime. Progress is in [ROADMAP.md](ROADMAP.md).
 
 ## Build
 
@@ -43,7 +46,7 @@ cmake --build build
 ./build/qu
 ```
 
-Covers FIFO order, restart recovery, capacity rejection, `PENDING → RUNNING`, and duplicate IDs.
+Covers FIFO order, restart recovery, capacity rejection, ack, fail, lease expiry, DLQ, execution deadline, and heartbeat.
 
 ## Formatting
 
